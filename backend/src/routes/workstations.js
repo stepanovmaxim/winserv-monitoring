@@ -3,7 +3,7 @@ const db = require('../db');
 const { requireAuth, requireApproved } = require('../middleware/authMiddleware');
 const { customerFilter, canSeeCustomer } = require('../services/scopeService');
 const { customerForDomain } = require('../services/tenantService');
-const { resolveWorkstation } = require('../lib/workstationIdentity');
+const { resolveWorkstation, hasFillerSerial } = require('../lib/workstationIdentity');
 const { normalizeHostname } = require('../lib/hostname');
 
 const REGISTRATION_KEY = process.env.REGISTRATION_KEY || 'winserv-reg-key-change-me';
@@ -58,8 +58,12 @@ async function upsertWorkstation(w, relayHost) {
 
   // Exact identity is the pair (uid, serial); anyByUid catches a clone off the
   // same image (same uid, different serial). See lib/workstationIdentity.
+  const byName = hasFillerSerial(serial) && hostname;
   const exactByUidSerial = uid
-    ? await db.queryOne("SELECT id, hostname, serial, clone_of FROM workstations WHERE agent_uid = $1 AND COALESCE(serial,'') = $2", [uid, serial])
+    ? await db.queryOne(
+      `SELECT id, hostname, serial, clone_of FROM workstations
+       WHERE agent_uid = $1 AND COALESCE(serial,'') = $2${byName ? ' AND LOWER(hostname) = LOWER($3)' : ''} ORDER BY id LIMIT 1`,
+      byName ? [uid, serial, hostname] : [uid, serial])
     : null;
   const anyByUid = (uid && !exactByUidSerial)
     ? await db.queryOne('SELECT id, hostname, serial, clone_of FROM workstations WHERE agent_uid = $1 ORDER BY id LIMIT 1', [uid])
@@ -129,13 +133,15 @@ async function upsertWorkstation(w, relayHost) {
       name: s(x.name, 200), version: s(x.version, 80), publisher: s(x.publisher, 160),
       installed_on: s(x.installed_on, 40),
     }));
-    await db.query('DELETE FROM workstation_software WHERE workstation_id = $1', [workstationId]);
-    for (const p of soft) {
-      await db.query(
-        'INSERT INTO workstation_software (workstation_id, name, version, publisher, installed_on) VALUES ($1,$2,$3,$4,$5)',
-        [workstationId, p.name, p.version, p.publisher, p.installed_on]
-      );
-    }
+    await db.transaction(async (q) => {
+      await q('DELETE FROM workstation_software WHERE workstation_id = $1', [workstationId]);
+      for (const p of soft) {
+        await q(
+          'INSERT INTO workstation_software (workstation_id, name, version, publisher, installed_on) VALUES ($1,$2,$3,$4,$5)',
+          [workstationId, p.name, p.version, p.publisher, p.installed_on]
+        );
+      }
+    });
   }
 
   return { saved: true, clone: pick.action === 'clone', rename: !!pick.renamedFrom };
@@ -159,7 +165,7 @@ router.get('/', requireAuth, requireApproved, async (req, res) => {
 router.get('/:id', requireAuth, requireApproved, async (req, res) => {
   const w = await db.queryOne('SELECT * FROM workstations WHERE id = $1', [req.params.id]);
   if (!w) return res.status(404).json({ error: 'Not found' });
-  if (w.customer_id && !(await canSeeCustomer(req.user, w.customer_id))) {
+  if (!(await canSeeCustomer(req.user, w.customer_id))) {
     return res.status(403).json({ error: 'No access' });
   }
   const software = await db.queryAll(

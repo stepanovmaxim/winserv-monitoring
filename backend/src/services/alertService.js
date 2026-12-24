@@ -77,6 +77,9 @@ async function checkFlapping(server, config) {
 }
 
 async function checkAlerts(serverId, metrics) {
+  // Just after a restart, evaluate nothing. Evaluating and only skipping the
+  // send marked a new problem as already announced, so it was never announced.
+  if (Date.now() - serverStart <= GRACE_MS) return;
   const config = await db.queryOne('SELECT * FROM telegram_config WHERE enabled = 1 LIMIT 1');
   if (!config) return;
 
@@ -135,7 +138,7 @@ async function checkAlerts(serverId, metrics) {
     else if (state === 'recovered') alerts.push(`<b>Memory OK</b> on ${serverLabel(server)}: ${memPct.toFixed(1)}%`);
   }
 
-  if (alerts.length > 0 && Date.now() - serverStart > GRACE_MS) {
+  if (alerts.length > 0) {
     const msg = alerts.join('\n');
     sendTelegramMessage(msg).catch(err => console.error('[Alert]', err.message));
     sendWebhookAlert(msg);

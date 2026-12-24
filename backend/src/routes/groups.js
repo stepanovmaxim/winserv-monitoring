@@ -1,6 +1,6 @@
 const express = require('express');
 const { requireAuth, requireAdmin, requireApproved } = require('../middleware/authMiddleware');
-const { customerFilter } = require('../services/scopeService');
+const { customerFilter, canEditGroup } = require('../services/scopeService');
 const db = require('../db');
 
 const router = express.Router();
@@ -33,6 +33,7 @@ router.put('/:id', requireAuth, requireAdmin, async (req, res) => {
   const { name, description, cpu_threshold, memory_threshold, disk_threshold } = req.body;
   const group = await db.queryOne('SELECT * FROM server_groups WHERE id = $1', [req.params.id]);
   if (!group) return res.status(404).json({ error: 'Group not found' });
+  if (!(await canEditGroup(req.user, group.id))) return res.status(403).json({ error: 'No access to this group' });
   const toThresh = (v, def) => v === undefined ? def : (v === '' || v === null ? null : (parseInt(v) || null));
   await db.query(
     `UPDATE server_groups SET name = $1, description = $2,
@@ -45,6 +46,7 @@ router.put('/:id', requireAuth, requireAdmin, async (req, res) => {
 });
 
 router.delete('/:id', requireAuth, requireAdmin, async (req, res) => {
+  if (!(await canEditGroup(req.user, req.params.id))) return res.status(403).json({ error: 'No access to this group' });
   await db.query('DELETE FROM server_groups WHERE id = $1', [req.params.id]);
   res.json({ success: true });
 });

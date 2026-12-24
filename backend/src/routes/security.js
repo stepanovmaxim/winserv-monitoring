@@ -11,6 +11,7 @@ const { logonKind } = require('../lib/logonKind');
 const { repairAccount } = require('../lib/accountName');
 const { dispatchAlert } = require('../services/alertDispatch');
 const { serverLabel } = require('../lib/serverLabel');
+const { toUtc } = require('../lib/eventTime');
 const { serviceOwner } = require('../lib/serviceRanges');
 const { customerFilter, canSeeServer, requireServerAccess } = require('../services/scopeService');
 
@@ -43,15 +44,16 @@ router.post('/', async (req, res) => {
   for (const ev of events) {
     const type = ev.event === 'success' ? 'success' : 'fail';
     // Dedup: agents resend a lookback window, so skip an already-stored event
-    // (same server/account/ip at the same timestamp).
+    // (same server/account/ip at the same timestamp). $7 is the time as agents
+    // before 2.60 had it stored, so an upgrade does not count the window twice.
     const r = await db.query(
       `INSERT INTO security_events (server_id, event, account, ip, logon_type, recorded_at)
-       SELECT $1, $2, $3, $4, $5, $6
+       SELECT $1, $2, $3, $4, $5, $6::timestamptz
        WHERE NOT EXISTS (
          SELECT 1 FROM security_events
-         WHERE server_id = $1 AND event = $2 AND account = $3 AND ip = $4 AND recorded_at = $6
+         WHERE server_id = $1 AND event = $2 AND account = $3 AND ip = $4 AND recorded_at IN ($6::timestamptz, $7::timestamptz)
        )`,
-      [serverId, type, repairAccount(ev.account), ev.ip || '', String(ev.logon_type || ''), ev.recorded_at || null]
+      [serverId, type, repairAccount(ev.account), ev.ip || '', String(ev.logon_type || ''), toUtc(ev.recorded_at, req.body.tz_offset), ev.recorded_at || null]
     );
     if (r.rowCount > 0) inserted++;
   }

@@ -594,7 +594,9 @@ async function initSchema() {
     -- The earlier build shipped a UNIQUE index on uid alone; drop it so a clone
     -- can be stored (CREATE IF NOT EXISTS would not replace the unique variant).
     DROP INDEX IF EXISTS idx_ws_uid;
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_uid_serial ON workstations(agent_uid, (COALESCE(serial,''))) WHERE agent_uid IS NOT NULL;
+    -- The hostname is part of it because filler serials are shared by clones.
+    DROP INDEX IF EXISTS idx_ws_uid_serial;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_ws_uid_serial_host ON workstations(agent_uid, (COALESCE(serial,'')), (LOWER(hostname))) WHERE agent_uid IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_ws_uid ON workstations(agent_uid) WHERE agent_uid IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_ws_customer ON workstations(customer_id);
     CREATE INDEX IF NOT EXISTS idx_ws_hostname ON workstations(LOWER(hostname));
@@ -714,6 +716,8 @@ async function initSchema() {
       PRIMARY KEY (server_id, disk_key)
     );
   `);
+
+  await db.exec(`ALTER TABLE disk_smart ADD COLUMN IF NOT EXISTS missing_since TIMESTAMPTZ`);
 
   console.log('PostgreSQL schema initialized');
 }

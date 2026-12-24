@@ -1,5 +1,6 @@
 const db = require('../db');
 const nodeFetch = require('node-fetch');
+const { toPlain } = require('../lib/tgText');
 
 // Optional extra alert channel. Posts a plain-text JSON body ({text}) that
 // Slack / Teams / custom incoming webhooks understand. HTML tags used for the
@@ -11,7 +12,8 @@ async function sendWebhookAlert(text) {
     await nodeFetch(c.alert_webhook_url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: String(text).replace(/<[^>]+>/g, '') }),
+      body: JSON.stringify({ text: toPlain(text) }),
+      timeout: 15000,
     });
   } catch (err) {
     console.error('[Webhook alert]', err.message);

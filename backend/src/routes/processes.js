@@ -31,10 +31,10 @@ router.post('/', async (req, res) => {
     .slice(0, 30)
     .map(p => [serverId, String(p.name).slice(0, 120), int(p.pid), num(p.cpu_pct), num(p.mem_mb)]);
 
-  await db.query('DELETE FROM process_snapshot WHERE server_id = $1', [serverId]);
-  for (const row of list) {
-    await db.query('INSERT INTO process_snapshot (server_id, name, pid, cpu_pct, mem_mb) VALUES ($1,$2,$3,$4,$5)', row);
-  }
+  await db.transaction(async (q) => {
+    await q('DELETE FROM process_snapshot WHERE server_id = $1', [serverId]);
+    for (const row of list) await q('INSERT INTO process_snapshot (server_id, name, pid, cpu_pct, mem_mb) VALUES ($1,$2,$3,$4,$5)', row);
+  });
   await db.query('UPDATE servers SET processes_at = NOW() WHERE id = $1', [serverId]);
   res.json({ success: true });
 });

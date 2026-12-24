@@ -2,7 +2,7 @@ const express = require('express');
 const { normalizeHostname } = require('../lib/hostname');
 const { chooseIdentity } = require('../lib/identity');
 const db = require('../db');
-const { v4: uuidv4 } = require('uuid');
+const { randomUUID } = require('crypto');
 const { checkAlerts, handleBackOnline } = require('../services/alertService');
 const { requireAuth, requireApproved } = require('../middleware/authMiddleware');
 const { requireServerAccess } = require('../services/scopeService');
@@ -71,7 +71,7 @@ router.post('/', async (req, res) => {
 
       let tok = await db.queryOne('SELECT token FROM agent_tokens WHERE server_id = $1', [serverId]);
       if (!tok) {
-        const newToken = uuidv4();
+        const newToken = randomUUID();
         await db.query('INSERT INTO agent_tokens (server_id, token) VALUES ($1, $2)', [serverId, newToken]);
       }
     }

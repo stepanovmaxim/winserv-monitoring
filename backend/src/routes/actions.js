@@ -1,10 +1,21 @@
 const express = require('express');
 const { requireAuth, requireAdmin } = require('../middleware/authMiddleware');
 const db = require('../db');
-const { customerFilter } = require('../services/scopeService');
+const { customerFilter, canSeeServer } = require('../services/scopeService');
 const { logAction } = require('../services/auditService');
 
 const router = express.Router();
+
+// The action with its hostname, or null once a 404/403 has been sent.
+async function loadAction(req, res) {
+  const a = await db.queryOne(
+    'SELECT sa.*, s.hostname FROM server_actions sa JOIN servers s ON s.id = sa.server_id WHERE sa.id = $1',
+    [req.params.id]
+  );
+  if (!a) { res.sendStatus(404); return null; }
+  if (!(await canSeeServer(req.user, a.server_id))) { res.status(403).json({ error: 'No access to this server' }); return null; }
+  return a;
+}
 
 router.get('/', requireAuth, requireAdmin, async (req, res) => {
   const scoped = await customerFilter(req.user, 's.customer_id', 1);
@@ -21,9 +32,11 @@ router.get('/', requireAuth, requireAdmin, async (req, res) => {
 
 router.get('/audit', requireAuth, requireAdmin, async (req, res) => {
   const limit = Math.min(parseInt(req.query.limit) || 100, 500);
+  const scoped = await customerFilter(req.user, 's.customer_id', 2);
   const rows = await db.queryAll(
-    'SELECT * FROM action_audit ORDER BY created_at DESC LIMIT $1',
-    [limit]
+    `SELECT aa.* FROM action_audit aa LEFT JOIN servers s ON s.id = aa.server_id
+     WHERE TRUE${scoped.sql} ORDER BY aa.created_at DESC LIMIT $1`,
+    [limit, ...scoped.params]
   );
   res.json(rows);
 });
@@ -32,6 +45,7 @@ router.post('/', requireAuth, requireAdmin, async (req, res) => {
   const { server_id, label, file_path, logout_users, allowed_chats, schedule_enabled, schedule_hide, schedule_show } = req.body;
   if (!server_id) return res.status(400).json({ error: 'server_id required' });
   if (!file_path) return res.status(400).json({ error: 'file_path required' });
+  if (!(await canSeeServer(req.user, server_id))) return res.status(403).json({ error: 'No access to this server' });
 
   const result = await db.query(
     `INSERT INTO server_actions (server_id, label, file_path, logout_users, allowed_chats, schedule_enabled, schedule_hide, schedule_show)
@@ -52,6 +66,10 @@ router.post('/bulk', requireAuth, requireAdmin, async (req, res) => {
   let filter = '';
   if (scope === 'group') { params.push(scope_id); filter = 'AND s.group_id = $2'; }
   else if (scope === 'customer') { params.push(scope_id); filter = 'AND s.customer_id = $2'; }
+  // "All" means all of the servers this admin is responsible for.
+  const scoped = await customerFilter(req.user, 's.customer_id', params.length + 1);
+  filter += scoped.sql;
+  params.push(...scoped.params);
 
   const rows = await db.queryAll(
     `UPDATE server_actions sa SET enabled = $1, applied = 0
@@ -67,8 +85,8 @@ router.post('/bulk', requireAuth, requireAdmin, async (req, res) => {
 
 router.put('/:id', requireAuth, requireAdmin, async (req, res) => {
   const { label, file_path, logout_users, allowed_chats, schedule_enabled, schedule_hide, schedule_show } = req.body;
-  const a = await db.queryOne('SELECT * FROM server_actions WHERE id = $1', [req.params.id]);
-  if (!a) return res.sendStatus(404);
+  const a = await loadAction(req, res);
+  if (!a) return;
 
   await db.query(
     `UPDATE server_actions SET label = $1, file_path = $2, logout_users = $3, allowed_chats = $4,
@@ -85,16 +103,15 @@ router.put('/:id', requireAuth, requireAdmin, async (req, res) => {
 });
 
 router.delete('/:id', requireAuth, requireAdmin, async (req, res) => {
-  await db.query('DELETE FROM server_actions WHERE id = $1', [req.params.id]);
+  const a = await loadAction(req, res);
+  if (!a) return;
+  await db.query('DELETE FROM server_actions WHERE id = $1', [a.id]);
   res.json({ success: true });
 });
 
 router.post('/:id/toggle', requireAuth, requireAdmin, async (req, res) => {
-  const a = await db.queryOne(
-    'SELECT sa.*, s.hostname FROM server_actions sa JOIN servers s ON s.id = sa.server_id WHERE sa.id = $1',
-    [req.params.id]
-  );
-  if (!a) return res.sendStatus(404);
+  const a = await loadAction(req, res);
+  if (!a) return;
   const newState = a.enabled ? 0 : 1;
   await db.query('UPDATE server_actions SET enabled = $1, applied = 0 WHERE id = $2', [newState, req.params.id]);
   logAction({

@@ -5,6 +5,9 @@ const { requireUnrestricted } = require('../services/scopeService');
 const { logAction } = require('../services/auditService');
 const { DEFAULT_IGNORE } = require('../services/serviceFilter');
 const { DEFAULT_BAD_ACCOUNTS } = require('../lib/banPolicy');
+const { chatRole, canToggle } = require('../lib/botAccess');
+const { callTelegram, callWithText } = require('../services/telegram');
+const { ensureWebhook } = require('../services/telegramWebhook');
 
 const router = express.Router();
 const TOKEN_MASK = '********';
@@ -63,7 +66,8 @@ router.put('/config', requireAuth, requireAdmin, requireUnrestricted, async (req
         disk_threshold !== undefined ? parseInt(disk_threshold) || 90 : existing.disk_threshold,
         authorized_chats !== undefined ? authorized_chats : existing.authorized_chats,
         viewer_chats !== undefined ? viewer_chats : existing.viewer_chats,
-        webhook_secret !== undefined ? webhook_secret : existing.webhook_secret,
+        // Never blank it: the bot refuses calls without a secret.
+        webhook_secret ? webhook_secret : existing.webhook_secret,
         digest_enabled !== undefined ? (digest_enabled ? 1 : 0) : existing.digest_enabled,
         digest_hour !== undefined ? parseInt(digest_hour) : existing.digest_hour,
         flap_threshold !== undefined ? parseInt(flap_threshold) || 6 : existing.flap_threshold,
@@ -126,33 +130,25 @@ router.put('/config', requireAuth, requireAdmin, requireUnrestricted, async (req
 
   res.json({ success: true });
 
-  if (bot_token && bot_token.includes(':')) {
-    const nodeFetch = require('node-fetch');
-    const publicUrl = process.env.PUBLIC_URL || ('http://localhost:' + (process.env.PORT || '3000'));
-    const webhookUrl = publicUrl.replace(/\/$/, '') + '/api/telegram/webhook';
-    const secret = webhook_secret || '';
-    const params = 'url=' + encodeURIComponent(webhookUrl) + (secret ? '&secret_token=' + encodeURIComponent(secret) : '');
-    nodeFetch('https://api.telegram.org/bot' + bot_token + '/setWebhook?' + params)
-      .then(r => r.json()).then(d => console.log('[Webhook]', d.description || 'registered:', webhookUrl))
-      .catch(() => {});
+  // A new token or secret has to be registered with Telegram as well, otherwise
+  // the two sides disagree and the bot stops answering.
+  if ((bot_token && bot_token.includes(':')) || (webhook_secret && webhook_secret !== existing?.webhook_secret)) {
+    await ensureWebhook();
+    const cfg = await db.queryOne('SELECT bot_token FROM telegram_config LIMIT 1');
     const commands = [
       { command: 'list', description: 'Show all server actions' },
       { command: 'hide', description: 'Hide file on server' },
       { command: 'show', description: 'Restore file on server' },
       { command: 'help', description: 'Bot commands help' },
     ];
-    nodeFetch('https://api.telegram.org/bot' + bot_token + '/setMyCommands', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ commands }),
-    }).catch(() => {});
+    callTelegram(cfg.bot_token, 'setMyCommands', { commands }).catch(() => {});
   }
 });
 
 router.post('/test', requireAuth, requireAdmin, async (req, res) => {
   const { sendTelegramMessage } = require('../services/telegram');
   try {
-    await sendTelegramMessage('Test message from WinServ Monitoring');
+    await sendTelegramMessage('Test message from WinServ Monitoring', { noRetry: true });
     res.json({ success: true, message: 'Test message sent' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -164,9 +160,9 @@ router.post('/webhook', async (req, res) => {
     const config = await db.queryOne('SELECT * FROM telegram_config WHERE enabled = 1 LIMIT 1');
     if (!config) return res.sendStatus(200);
 
-    if (config.webhook_secret) {
-      const token = req.headers['x-telegram-bot-api-secret-token'];
-      if (token !== config.webhook_secret) return res.sendStatus(403);
+    // Fail closed: ensureWebhook() stores a secret as soon as Telegram takes it.
+    if (!config.webhook_secret || req.headers['x-telegram-bot-api-secret-token'] !== config.webhook_secret) {
+      return res.sendStatus(403);
     }
 
     const callback = req.body?.callback_query;
@@ -174,30 +170,21 @@ router.post('/webhook', async (req, res) => {
       const chatId = String(callback.message?.chat?.id);
       const data = callback.data;
       if (!chatId || !data) return res.sendStatus(200);
-      const parts = data.split('_');
-      if (parts[0] === 'toggle' && parts[1]) {
-        const actionId = parseInt(parts[1]);
-        await db.query('UPDATE server_actions SET enabled = CASE WHEN enabled = 1 THEN 0 ELSE 1 END, applied = 0 WHERE id = $1', [actionId]);
-        await answerCallback(config, callback.id, 'Toggled. Agent will apply within 1 min.');
-        const a = await db.queryOne('SELECT sa.*, s.hostname FROM server_actions sa JOIN servers s ON s.id = sa.server_id WHERE sa.id = $1', [actionId]);
-        if (a) {
-          logAction({ action_id: a.id, server_id: a.server_id, hostname: a.hostname, label: a.label, new_state: a.enabled ? 'HIDDEN' : 'VISIBLE', source: 'telegram', actor: chatId });
-          await sendBotReplyRaw(config, chatId, `<b>${a.hostname}</b>: ${a.label || a.file_path} → ${a.enabled ? 'HIDDEN' : 'VISIBLE'}`, null);
-        }
+      const m = /^(toggle|dohide|doshow)_(\d+)$/.exec(data);
+      if (!m) {
+        await answerCallback(config, callback.id, '');
+        return res.sendStatus(200);
       }
-      if ((parts[0] === 'dohide' || parts[0] === 'doshow') && parts[1]) {
-        const actionId = parseInt(parts[1]);
-        const newState = parts[0] === 'dohide' ? 1 : 0;
-        await db.query('UPDATE server_actions SET enabled = $1, applied = 0 WHERE id = $2', [newState, actionId]);
-        await answerCallback(config, callback.id, parts[0] === 'dohide' ? 'Hiding...' : 'Showing...');
-        const a = await db.queryOne('SELECT sa.*, s.hostname FROM server_actions sa JOIN servers s ON s.id = sa.server_id WHERE sa.id = $1', [actionId]);
-        if (a) {
-          logAction({ action_id: a.id, server_id: a.server_id, hostname: a.hostname, label: a.label, new_state: newState ? 'HIDDEN' : 'VISIBLE', source: 'telegram', actor: chatId });
-          const actionLabel = a.hostname + ': ' + (a.label || a.file_path);
-          const newStatus = newState ? 'HIDING' : 'SHOWING';
-          await sendBotReplyRaw(config, chatId, '<b>' + actionLabel + '</b> → ' + newStatus + ' (agent applies within 1 min)', null);
-        }
+      const a = await db.queryOne('SELECT sa.*, s.hostname FROM server_actions sa JOIN servers s ON s.id = sa.server_id WHERE sa.id = $1', [parseInt(m[2])]);
+      if (!a || !canToggle(config, chatId, a)) {
+        await answerCallback(config, callback.id, 'Not allowed.');
+        return res.sendStatus(200);
       }
+      const newState = m[1] === 'toggle' ? (a.enabled ? 0 : 1) : m[1] === 'dohide' ? 1 : 0;
+      await db.query('UPDATE server_actions SET enabled = $1, applied = 0 WHERE id = $2', [newState, a.id]);
+      logAction({ action_id: a.id, server_id: a.server_id, hostname: a.hostname, label: a.label, new_state: newState ? 'HIDDEN' : 'VISIBLE', source: 'telegram', actor: chatId });
+      await answerCallback(config, callback.id, newState ? 'Hiding...' : 'Showing...');
+      await sendBotReply(config, chatId, `<b>${a.hostname}</b>: ${a.label || a.file_path} → ${newState ? 'HIDING' : 'SHOWING'} (agent applies within 1 min)`);
       return res.sendStatus(200);
     }
 
@@ -207,23 +194,17 @@ router.post('/webhook', async (req, res) => {
     const chatId = String(msg.chat?.id);
     if (!chatId || !text) return res.sendStatus(200);
 
-    const authorized = (config.authorized_chats || '').split(',').map(s => s.trim()).filter(Boolean);
-    const viewers = (config.viewer_chats || '').split(',').map(s => s.trim()).filter(Boolean);
-    const isAdmin = authorized.includes(chatId);
-    const isViewer = viewers.includes(chatId);
+    const role = chatRole(config, chatId);
+    if (!role) return res.sendStatus(200);
+    const isAdmin = role === 'admin';
 
-    if (!isAdmin && !isViewer) {
-      return res.sendStatus(200);
-    }
-
-    const { sendTelegramMessage } = require('../services/telegram');
     const parts = text.split(/\s+/);
     let cmd = parts[0].toLowerCase();
     if (cmd.includes('@')) cmd = cmd.split('@')[0];
 
     if (cmd === '/start' || cmd === '/help') {
       const allActions = await db.queryAll('SELECT sa.*, s.hostname FROM server_actions sa JOIN servers s ON s.id = sa.server_id ORDER BY s.hostname');
-      const actions = filterActionsForUser(allActions, config, chatId);
+      const actions = allActions.filter(x => canToggle(config, chatId, x));
 
       const keyboard = { inline_keyboard: [] };
       for (const a of actions) {
@@ -248,10 +229,6 @@ router.post('/webhook', async (req, res) => {
         await sendBotReply(config, chatId, '/list requires admin access.');
         return res.sendStatus(200);
       }
-      if (!isAdmin) {
-        await sendBotReply(config, chatId, '/list requires admin access.');
-        return res.sendStatus(200);
-      }
       const actions = await db.queryAll(
         'SELECT sa.*, s.hostname FROM server_actions sa JOIN servers s ON s.id = sa.server_id ORDER BY s.hostname'
       );
@@ -262,14 +239,13 @@ router.post('/webhook', async (req, res) => {
 
     if (cmd === '/hide' || cmd === '/show') {
       const allActions = await db.queryAll('SELECT sa.*, s.hostname FROM server_actions sa JOIN servers s ON s.id = sa.server_id');
-      const myActions = filterActionsForUser(allActions, config, chatId);
+      const myActions = allActions.filter(x => canToggle(config, chatId, x));
       if (myActions.length === 0) {
         await sendBotReply(config, chatId, 'No actions available or access denied.');
         return res.sendStatus(200);
       }
       const search = parts.slice(1).join(' ').toLowerCase();
       if (!search) {
-        const wantHide = cmd === '/hide';
         const keyboard = { inline_keyboard: [] };
         for (const a of myActions) {
           const label = `${a.hostname}: ${a.label || a.file_path}`;
@@ -280,14 +256,9 @@ router.post('/webhook', async (req, res) => {
         await sendBotReplyRaw(config, chatId, 'Choose server to ' + (cmd === '/hide' ? 'hide:' : 'show:'), keyboard);
         return res.sendStatus(200);
       }
-      if (!search) {
-        await sendBotReply(config, chatId, 'Usage: ' + cmd + ' &lt;server name or label&gt;');
-        return res.sendStatus(200);
-      }
-      const actions = await db.queryAll(
-        `SELECT sa.*, s.hostname FROM server_actions sa JOIN servers s ON s.id = sa.server_id
-         WHERE LOWER(s.hostname) LIKE $1 OR LOWER(sa.label) LIKE $1`, ['%' + search + '%']
-      );
+      // Search only among the actions this chat may use, not all of them.
+      const actions = myActions.filter(x =>
+        String(x.hostname || '').toLowerCase().includes(search) || String(x.label || '').toLowerCase().includes(search));
       if (actions.length === 0) {
         await sendBotReply(config, chatId, 'No actions found for: ' + search);
         return res.sendStatus(200);
@@ -320,34 +291,15 @@ async function sendBotReply(config, chatId, text) {
 }
 
 async function sendBotReplyRaw(config, chatId, text, extra) {
-  const nodeFetch = require('node-fetch');
   try {
-    const body = { chat_id: chatId, text, parse_mode: 'HTML' };
-    if (extra) body.reply_markup = extra;
-    await nodeFetch(`https://api.telegram.org/bot${config.bot_token}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-  } catch {}
+    await callWithText(config.bot_token, 'sendMessage', { chat_id: chatId, ...(extra ? { reply_markup: extra } : {}) }, text);
+  } catch (err) { console.error('[Bot] reply failed:', err.message); }
 }
 
 async function answerCallback(config, callbackId, text) {
-  const nodeFetch = require('node-fetch');
   try {
-    await nodeFetch(`https://api.telegram.org/bot${config.bot_token}/answerCallbackQuery`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ callback_query_id: callbackId, text, show_alert: false }),
-    });
-  } catch {}
-}
-
-function filterActionsForUser(actions, config, chatId) {
-  const adminList = (config.authorized_chats || '').split(',').map(s => s.trim()).filter(Boolean);
-  const viewerList = (config.viewer_chats || '').split(',').map(s => s.trim()).filter(Boolean);
-  if (adminList.includes(chatId) || viewerList.includes(chatId)) return actions;
-  return [];
+    await callTelegram(config.bot_token, 'answerCallbackQuery', { callback_query_id: callbackId, text, show_alert: false });
+  } catch (err) { console.error('[Bot] callback answer failed:', err.message); }
 }
 
 module.exports = router;

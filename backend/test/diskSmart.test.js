@@ -77,3 +77,11 @@ test('transitions announce only changes', () => {
   assert.strictEqual(smartTransition(1, { level: 0, newErrors: 0 }), 'recovered');
   assert.strictEqual(smartTransition(0, { level: 0, newErrors: 3 }), 'errors');
 });
+
+test('a disk counts as gone only after staying absent for about two hours', () => {
+  const { missingVerdict } = require('../src/lib/diskSmart');
+  const now = Date.parse('2026-12-24T12:00:00Z');
+  assert.equal(missingVerdict(null, now), 'start');
+  assert.equal(missingVerdict('2026-12-24T11:00:00Z', now), 'wait');
+  assert.equal(missingVerdict('2026-12-24T10:00:00Z', now), 'gone');
+});

@@ -1,8 +1,8 @@
 const express = require('express');
 const { requireAuth, requireAdmin, requireApproved } = require('../middleware/authMiddleware');
 const db = require('../db');
-const { v4: uuidv4 } = require('uuid');
-const { customerFilter, canSeeServer, requireServerAccess } = require('../services/scopeService');
+const { randomUUID } = require('crypto');
+const { requireUnrestricted, customerFilter, canSeeServer, requireServerAccess } = require('../services/scopeService');
 
 const router = express.Router();
 
@@ -46,7 +46,7 @@ router.get('/', requireAuth, requireApproved, async (req, res) => {
   res.json(servers);
 });
 
-router.post('/', requireAuth, requireAdmin, async (req, res) => {
+router.post('/', requireAuth, requireAdmin, requireUnrestricted, async (req, res) => {
   const { hostname, display_name, ip_address, group_id, os_info } = req.body;
   if (!hostname) return res.status(400).json({ error: 'hostname is required' });
 
@@ -55,7 +55,7 @@ router.post('/', requireAuth, requireAdmin, async (req, res) => {
     [hostname, req.body.description || '', ip_address || '', group_id || null, os_info || '']
   );
 
-  const token = uuidv4();
+  const token = randomUUID();
   await db.query('INSERT INTO agent_tokens (server_id, token) VALUES ($1, $2)', [result.rows[0].id, token]);
 
   res.json({ id: result.rows[0].id, token });
@@ -142,7 +142,7 @@ router.get('/:id/token', requireAuth, requireAdmin, requireServerAccess('id'), a
 
 router.post('/:id/regenerate-token', requireAuth, requireAdmin, requireServerAccess('id'), async (req, res) => {
   await db.query('DELETE FROM agent_tokens WHERE server_id = $1', [req.params.id]);
-  const token = uuidv4();
+  const token = randomUUID();
   await db.query('INSERT INTO agent_tokens (server_id, token) VALUES ($1, $2)', [req.params.id, token]);
   res.json({ token });
 });

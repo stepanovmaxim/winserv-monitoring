@@ -61,7 +61,27 @@ function requireServerAccess(param = 'serverId') {
   };
 }
 
+// A group can hold servers of several customers, so a scoped admin may change it
+// only when every server in it is theirs.
+async function canEditGroup(user, groupId) {
+  const scope = await getScope(user);
+  if (isUnrestricted(scope)) return true;
+  const r = await db.queryOne(
+    `SELECT COUNT(*)::int AS n, COUNT(*) FILTER (WHERE customer_id = ANY($2))::int AS mine
+     FROM servers WHERE group_id = $1`, [groupId, scope]);
+  return !!r && r.n > 0 && r.n === r.mine;
+}
+
+// May this user act on a whole scope (maintenance window, bulk action)?
+async function canManageScope(user, type, id) {
+  if (type === 'server') return canSeeServer(user, id);
+  if (type === 'customer') return canSeeCustomer(user, id);
+  if (type === 'group') return canEditGroup(user, id);
+  return isUnrestricted(await getScope(user));
+}
+
 module.exports = {
+  canEditGroup, canManageScope,
   getScope, customerFilter, canSeeCustomer, canSeeServer, requireServerAccess,
   requireUnrestricted, isUnrestricted, effectiveCustomerIds,
 };

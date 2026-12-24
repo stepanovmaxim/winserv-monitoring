@@ -1,5 +1,6 @@
 require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') });
 const express = require('express');
+require('./lib/asyncRoutes'); // before any router is created
 const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
@@ -41,6 +42,7 @@ const { runForecasts } = require('./services/diskForecastService');
 const { heartbeat } = require('./services/sseService');
 const { maybeSendDigest } = require('./services/digestService');
 const { runScheduledActions } = require('./services/scheduleService');
+const { ensureWebhook } = require('./services/telegramWebhook');
 const { runDueChecks } = require('./services/checkService');
 const { expireBans, runAutoban } = require('./services/banService');
 
@@ -125,7 +127,7 @@ async function start() {
   app.use('/api/inventory-report', ingestLimiter, inventoryRoutes);
   app.use('/api/process-report', ingestLimiter, processRoutes);
   app.use('/api/workstations', workstationRoutes);
-  app.use('/api/updates', updateRoutes);
+  app.use('/api/updates', ingestLimiter, updateRoutes);
   app.use('/api/event-triggers', eventTriggerRoutes);
   app.use('/api/checks', checkRoutes);
   app.use('/api/alerts', alertRoutes);
@@ -133,20 +135,22 @@ async function start() {
 
   app.get('/api/health', async (req, res) => {
     try {
-      await db.queryOne('SELECT 1');
+      await db.query('SELECT 1', [], 0);
       res.json({ status: 'ok', db: 'connected', timestamp: new Date().toISOString() });
     } catch {
-      res.json({ status: 'ok', db: 'disconnected', timestamp: new Date().toISOString() });
+      // Not 200: the watchdog looks only at the status code.
+      res.status(503).json({ status: 'error', db: 'disconnected', timestamp: new Date().toISOString() });
     }
   });
+
+  // An unknown API path used to get no answer at all and hang the client.
+  app.use('/api', (req, res) => res.status(404).json({ error: 'not found' }));
 
   const frontendDist = path.join(__dirname, '..', '..', 'frontend', 'dist');
   if (fs.existsSync(frontendDist)) {
     app.use(express.static(frontendDist));
     app.get('*', (req, res) => {
-      if (!req.path.startsWith('/api')) {
-        res.sendFile(path.join(frontendDist, 'index.html'));
-      }
+      res.sendFile(path.join(frontendDist, 'index.html'));
     });
   }
 
@@ -165,6 +169,8 @@ async function start() {
   app.listen(PORT, process.env.BIND_HOST || '0.0.0.0', () => {
     console.log(`WinServ Monitoring API running on port ${PORT}`);
   });
+
+  ensureWebhook();
 
   setInterval(checkOfflineServers, 30000);
 

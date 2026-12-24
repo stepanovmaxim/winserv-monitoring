@@ -1,7 +1,7 @@
 const express = require('express');
 const { normalizeHostname } = require('../lib/hostname');
 const db = require('../db');
-const { v4: uuidv4 } = require('uuid');
+const { randomUUID } = require('crypto');
 const { requireAuth, requireApproved } = require('../middleware/authMiddleware');
 const { requireServerAccess } = require('../services/scopeService');
 const { assignCustomerByDomain } = require('../services/tenantService');
@@ -9,6 +9,7 @@ const { sendTelegramMessage } = require('../services/telegram');
 const { sendWebhookAlert } = require('../services/webhookService');
 const { isMuted } = require('../services/maintenanceService');
 const { logAlert } = require('../services/alertLog');
+const { toUtc } = require('../lib/eventTime');
 
 const REGISTRATION_KEY = process.env.REGISTRATION_KEY || 'winserv-reg-key-change-me';
 const router = express.Router();
@@ -27,6 +28,9 @@ async function checkEventTriggers(serverId, newEvents) {
   if (!server || await isMuted(server)) return;
 
   for (const ev of newEvents) {
+    // Defender installs a throwaway MpKsl… driver with every signature update,
+    // which looks exactly like "new service installed" several times a day.
+    if (ev.event_id === 7045 && /\bMpKsl/i.test(ev.message || '')) continue;
     const t = triggers.find(tr => tr.event_id === (ev.event_id || 0) &&
       (!tr.source_match || String(ev.source || '').toLowerCase().includes(tr.source_match.toLowerCase())));
     if (!t) continue;
@@ -75,7 +79,7 @@ router.post('/', async (req, res) => {
         [h, 'online']
       );
       server = { id: result.rows[0].id };
-      const newToken = uuidv4();
+      const newToken = randomUUID();
       await db.query('INSERT INTO agent_tokens (server_id, token) VALUES ($1, $2) ON CONFLICT DO NOTHING', [server.id, newToken]);
     }
     serverId = server.id;
@@ -125,7 +129,7 @@ router.post('/', async (req, res) => {
          WHERE server_id = $1 AND event_source = $2 AND event_id = $3 AND message = $5
            AND created_at > NOW() - INTERVAL '30 minutes'
        )`,
-      [serverId, ev.source || '', ev.event_id || 0, lvl, ev.message || '', ev.recorded_at || null]
+      [serverId, ev.source || '', ev.event_id || 0, lvl, ev.message || '', toUtc(ev.recorded_at, req.body.tz_offset)]
     );
     if (r.rowCount > 0) { inserted++; newEvents.push({ source: ev.source || '', event_id: ev.event_id || 0, message: ev.message || '' }); }
   }

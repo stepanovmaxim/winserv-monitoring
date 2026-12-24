@@ -1,6 +1,7 @@
 const db = require('../db');
+const { stripTags } = require('../lib/tgText');
 
-const strip = (s) => String(s || '').replace(/<[^>]+>/g, '').trim();
+const strip = (s) => stripTags(s).trim();
 
 // Insert one journal row and resolve with its id. Rejects on a database error.
 async function insertAlert({ severity = 'warning', kind = '', title = '', message = '', server_id = null, check_id = null, customer_id = null, group_key = null } = {}) {

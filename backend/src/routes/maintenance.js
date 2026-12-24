@@ -1,7 +1,7 @@
 const express = require('express');
 const { requireAuth, requireAdmin, requireApproved } = require('../middleware/authMiddleware');
 const db = require('../db');
-const { customerFilter } = require('../services/scopeService');
+const { customerFilter, canManageScope } = require('../services/scopeService');
 
 const router = express.Router();
 
@@ -34,6 +34,7 @@ router.post('/', requireAuth, requireAdmin, async (req, res) => {
   const validScopes = ['global', 'customer', 'group', 'server'];
   if (!validScopes.includes(scope_type)) return res.status(400).json({ error: 'invalid scope_type' });
   if (scope_type !== 'global' && !scope_id) return res.status(400).json({ error: 'scope_id required' });
+  if (!(await canManageScope(req.user, scope_type, scope_id))) return res.status(403).json({ error: 'No access to this scope' });
 
   // Quick-mute convenience: no explicit window → start now for duration_minutes.
   if (!starts_at && req.body.duration_minutes) {
@@ -56,6 +57,8 @@ router.post('/', requireAuth, requireAdmin, async (req, res) => {
 });
 
 router.delete('/:id', requireAuth, requireAdmin, async (req, res) => {
+  const mw = await db.queryOne('SELECT scope_type, scope_id FROM maintenance_windows WHERE id = $1', [req.params.id]);
+  if (mw && !(await canManageScope(req.user, mw.scope_type, mw.scope_id))) return res.status(403).json({ error: 'No access to this scope' });
   await db.query('DELETE FROM maintenance_windows WHERE id = $1', [req.params.id]);
   res.json({ success: true });
 });

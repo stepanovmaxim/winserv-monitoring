@@ -1,9 +1,19 @@
 const express = require('express');
 const { requireAuth, requireAdmin, requireApproved } = require('../middleware/authMiddleware');
-const { customerFilter } = require('../services/scopeService');
+const { customerFilter, canSeeCustomer } = require('../services/scopeService');
 const db = require('../db');
 
 const router = express.Router();
+
+// The alert, or null once a 404/403 has been sent.
+async function loadAlert(req, res) {
+  const a = await db.queryOne(
+    `SELECT a.*, COALESCE(a.customer_id, s.customer_id) AS scope_customer
+     FROM alerts a LEFT JOIN servers s ON s.id = a.server_id WHERE a.id = $1`, [req.params.id]);
+  if (!a) { res.status(404).json({ error: 'not found' }); return null; }
+  if (!(await canSeeCustomer(req.user, a.scope_customer))) { res.status(403).json({ error: 'No access to this alert' }); return null; }
+  return a;
+}
 
 // Alert journal, newest first. Filters: ?ack=0|1, ?severity=, ?kind=, ?limit=.
 router.get('/', requireAuth, requireApproved, async (req, res) => {
@@ -41,6 +51,7 @@ router.get('/unacked-count', requireAuth, requireApproved, async (req, res) => {
 });
 
 router.post('/:id/ack', requireAuth, requireApproved, async (req, res) => {
+  if (!(await loadAlert(req, res))) return;
   await db.query(
     `UPDATE alerts SET acknowledged_at = NOW(), acknowledged_by = $1 WHERE id = $2 AND acknowledged_at IS NULL`,
     [req.user.email || req.user.name || '', req.params.id]
@@ -48,11 +59,14 @@ router.post('/:id/ack', requireAuth, requireApproved, async (req, res) => {
   res.json({ success: true });
 });
 
-// Acknowledge every currently-unacknowledged alert.
+// Acknowledge every currently-unacknowledged alert the user can see.
 router.post('/ack-all', requireAuth, requireApproved, async (req, res) => {
+  const scoped = await customerFilter(req.user, 'COALESCE(a.customer_id, s.customer_id)', 2);
   const r = await db.query(
-    `UPDATE alerts SET acknowledged_at = NOW(), acknowledged_by = $1 WHERE acknowledged_at IS NULL`,
-    [req.user.email || req.user.name || '']
+    `UPDATE alerts SET acknowledged_at = NOW(), acknowledged_by = $1 WHERE id IN (
+       SELECT a.id FROM alerts a LEFT JOIN servers s ON s.id = a.server_id
+       WHERE a.acknowledged_at IS NULL${scoped.sql})`,
+    [req.user.email || req.user.name || '', ...scoped.params]
   );
   res.json({ success: true, count: r.rowCount });
 });
@@ -62,8 +76,8 @@ router.post('/ack-all', requireAuth, requireApproved, async (req, res) => {
 // mute infrastructure so all alerting paths honour it immediately.
 router.post('/:id/snooze', requireAuth, requireAdmin, async (req, res) => {
   const mins = Math.min(Math.max(parseInt(req.body.minutes) || 60, 5), 7 * 24 * 60);
-  const a = await db.queryOne('SELECT * FROM alerts WHERE id = $1', [req.params.id]);
-  if (!a) return res.status(404).json({ error: 'not found' });
+  const a = await loadAlert(req, res);
+  if (!a) return;
 
   let scope_type = null, scope_id = null;
   if (a.server_id) { scope_type = 'server'; scope_id = a.server_id; }

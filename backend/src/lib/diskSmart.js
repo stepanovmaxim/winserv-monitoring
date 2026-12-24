@@ -114,4 +114,12 @@ function smartTransition(prevLevel, cur) {
   return null;
 }
 
-module.exports = { normalizeDisk, assessDisk, smartTransition, WEAR_WARN };
+// A known disk is absent from a successful listing. It counts as gone only once
+// it has stayed absent across hourly reports: 'start' the clock, 'wait', 'gone'.
+const MISSING_MS = 110 * 60 * 1000;
+function missingVerdict(missingSince, now = Date.now()) {
+  if (!missingSince) return 'start';
+  return now - new Date(missingSince).getTime() >= MISSING_MS ? 'gone' : 'wait';
+}
+
+module.exports = { missingVerdict, normalizeDisk, assessDisk, smartTransition, WEAR_WARN };

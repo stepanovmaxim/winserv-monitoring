@@ -1,5 +1,6 @@
 const { Pool } = require('pg');
 require('dotenv').config();
+const { isTransient, cleanParam } = require('./lib/dbErrors');
 
 const connectionString = process.env.DATABASE_URL || 'postgresql://localhost:5432/postgres';
 console.log('Connecting to PostgreSQL...');
@@ -17,6 +18,7 @@ pool.on('error', (err) => {
 });
 
 async function query(sql, params = [], retries = 2) {
+  params = params.map(cleanParam);
   for (let i = 0; i <= retries; i++) {
     try {
       const client = await pool.connect();
@@ -27,7 +29,7 @@ async function query(sql, params = [], retries = 2) {
         client.release();
       }
     } catch (err) {
-      if (i === retries) throw err;
+      if (i === retries || !isTransient(err)) throw err;
       console.error('DB query retry', i + 1, err.message);
       await new Promise(r => setTimeout(r, 1000));
     }
@@ -48,4 +50,23 @@ async function exec(sql) {
   await query(sql);
 }
 
-module.exports = { pool, query, queryOne, queryAll, exec };
+// Run fn(q) inside one transaction, where q(sql, params) uses its connection.
+// For "replace the snapshot" writes: a failing insert must not leave the old
+// rows deleted and the new ones half written.
+async function transaction(fn) {
+  const client = await pool.connect();
+  let broken;
+  try {
+    await client.query('BEGIN');
+    const out = await fn((sql, params = []) => client.query(sql, params.map(cleanParam)));
+    await client.query('COMMIT');
+    return out;
+  } catch (err) {
+    try { await client.query('ROLLBACK'); } catch (e) { broken = e; }
+    throw err;
+  } finally {
+    client.release(broken);
+  }
+}
+
+module.exports = { transaction, pool, query, queryOne, queryAll, exec };

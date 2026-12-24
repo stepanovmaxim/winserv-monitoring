@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { resolveWorkstation } = require('../src/lib/workstationIdentity');
+const { resolveWorkstation, hasFillerSerial } = require('../src/lib/workstationIdentity');
 
 const UID = '75f1af8a-6bf5-4d23-b9b4-42cc554981ac';
 
@@ -84,4 +84,28 @@ test('no uid and an unknown hostname is new', () => {
 test('missing input never throws', () => {
   assert.equal(resolveWorkstation({}).action, 'create');
   assert.equal(resolveWorkstation({ hostname: null, uid: null, serial: null }).action, 'create');
+});
+
+test('filler serials are recognised, real ones are not', () => {
+  for (const v of ['To be filled by O.E.M.', 'Default string', 'Not Applicable', '0000000', 'None']) assert.ok(hasFillerSerial(v), v);
+  for (const v of ['', null, 'PF67VLDK', 'K2603N0051708', '00A1']) assert.ok(!hasFillerSerial(v), String(v));
+});
+
+// INROELSTANOK022/023: one image, the same filler serial on both boards.
+test('two clones with a filler serial keep separate records', () => {
+  const r = resolveWorkstation({
+    anyByUid: { id: 15, hostname: 'STANOK023', serial: 'To be filled by O.E.M.', clone_of: null },
+    hostname: 'STANOK022', uid: UID, serial: 'To be filled by O.E.M.',
+  });
+  assert.equal(r.action, 'clone');
+  assert.equal(r.cloneOf, 15);
+});
+
+test('a filler serial replaced by a real one on the same PC is not a clone', () => {
+  const r = resolveWorkstation({
+    anyByUid: { id: 15, hostname: 'PC-001', serial: 'Default string', clone_of: null },
+    hostname: 'pc-001', uid: UID, serial: 'SN9',
+  });
+  assert.equal(r.action, 'update');
+  assert.equal(r.workstationId, 15);
 });

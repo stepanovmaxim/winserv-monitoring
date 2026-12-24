@@ -12,12 +12,23 @@ ENV_FILE=/opt/winserv/backend/.env
 STATE=/tmp/winserv-watchdog.state
 HEALTH_URL=http://localhost:3000/api/health
 
+# Bot credentials are cached so an alert can still go out while the database is
+# the thing that is down.
+CACHE=/root/.winserv-watchdog
+
 DATABASE_URL=$(grep -E '^DATABASE_URL=' "$ENV_FILE" 2>/dev/null | cut -d= -f2-)
+
+refresh_cache() {
+  local row
+  row=$(PGCONNECT_TIMEOUT=5 psql "$DATABASE_URL" -tAc \
+    "SELECT bot_token||'|'||chat_id FROM telegram_config WHERE enabled=1 AND bot_token<>'' LIMIT 1" 2>/dev/null)
+  [ -n "$row" ] && ( umask 077; echo "$row" > "$CACHE" )
+}
 
 notify() {
   local msg="$1" row token chat
-  row=$(psql "$DATABASE_URL" -tAc \
-    "SELECT bot_token||'|'||chat_id FROM telegram_config WHERE enabled=1 AND bot_token<>'' LIMIT 1" 2>/dev/null)
+  refresh_cache
+  row=$(cat "$CACHE" 2>/dev/null)
   token=${row%%|*}; chat=${row#*|}
   [ -n "$token" ] && [ -n "$chat" ] && curl -s -m 10 \
     "https://api.telegram.org/bot${token}/sendMessage" \
@@ -30,6 +41,7 @@ prev=$(cat "$STATE" 2>/dev/null || echo ok)
 if [ "$code" = "200" ]; then
   [ "$prev" != "ok" ] && notify "✅ <b>WinServ backend recovered</b>"
   echo ok > "$STATE"
+  [ -n "$(find "$CACHE" -mmin -1440 2>/dev/null)" ] || refresh_cache
 else
   if [ "$prev" = "ok" ]; then
     echo down > "$STATE"

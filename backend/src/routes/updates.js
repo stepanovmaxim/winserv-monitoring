@@ -24,14 +24,16 @@ router.post('/', async (req, res) => {
       const seen = new Set();
       const list = (Array.isArray(scan.updates) ? scan.updates : []).slice(0, 500).map(normalizeUpdate)
         .filter(u => u && !seen.has(u.id) && seen.add(u.id));
-      await db.query('DELETE FROM windows_updates WHERE server_id = $1', [server.id]);
+      await db.transaction(async (q) => {
+      await q('DELETE FROM windows_updates WHERE server_id = $1', [server.id]);
       for (const u of list) {
-        await db.query(
+        await q(
           `INSERT INTO windows_updates (server_id, update_id, title, kb, severity, categories, size_mb, downloaded, security, preview, upgrade)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
           [server.id, u.id, u.title, u.kb, u.severity, u.categories, u.size_mb, u.downloaded ? 1 : 0, u.security ? 1 : 0, u.preview ? 1 : 0, u.upgrade ? 1 : 0]
         );
       }
+      });
       await db.query(`UPDATE servers SET wu_scan_at = NOW(), wu_error = '', wu_reboot_required = $1 WHERE id = $2`,
         [scan.reboot_required ? 1 : 0, server.id]);
     } else {

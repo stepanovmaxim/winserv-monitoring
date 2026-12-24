@@ -10,8 +10,9 @@ const { parseIgnore, isIgnoredService } = require('../services/serviceFilter');
 const { logAlert } = require('../services/alertLog');
 const { shouldAlertShadowDrop } = require('../lib/ransomPolicy');
 const { scoreServer } = require('../lib/securityScore');
-const { normalizeDisk, assessDisk, smartTransition } = require('../lib/diskSmart');
+const { normalizeDisk, assessDisk, smartTransition, missingVerdict } = require('../lib/diskSmart');
 const { serverLabel } = require('../lib/serverLabel');
+const { toUtc } = require('../lib/eventTime');
 const { dispatchAlert } = require('../services/alertDispatch');
 
 const REGISTRATION_KEY = process.env.REGISTRATION_KEY || 'winserv-reg-key-change-me';
@@ -66,16 +67,18 @@ router.post('/', async (req, res) => {
   }
 
   // Replace the snapshot.
-  await db.query('DELETE FROM health_items WHERE server_id = $1', [serverId]);
+  await db.transaction(async (q) => {
+  await q('DELETE FROM health_items WHERE server_id = $1', [serverId]);
   for (const s of services) {
-    await db.query("INSERT INTO health_items (server_id, kind, name, detail) VALUES ($1, 'service_stopped', $2, $3)", [serverId, s.name || '', s.display || '']);
+    await q("INSERT INTO health_items (server_id, kind, name, detail) VALUES ($1, 'service_stopped', $2, $3)", [serverId, s.name || '', s.display || '']);
   }
   for (const c of certs) {
-    await db.query("INSERT INTO health_items (server_id, kind, name, expires_at) VALUES ($1, 'cert_expiring', $2, $3)", [serverId, c.subject || '', c.expires || null]);
+    await q("INSERT INTO health_items (server_id, kind, name, expires_at) VALUES ($1, 'cert_expiring', $2, $3)", [serverId, c.subject || '', c.expires || null]);
   }
   for (const t of tasks) {
-    await db.query("INSERT INTO health_items (server_id, kind, name, detail) VALUES ($1, 'task_failed', $2, $3)", [serverId, t.name || '', 'result ' + (t.result != null ? t.result : '?')]);
+    await q("INSERT INTO health_items (server_id, kind, name, detail) VALUES ($1, 'task_failed', $2, $3)", [serverId, t.name || '', 'result ' + (t.result != null ? t.result : '?')]);
   }
+  });
   await db.query('UPDATE servers SET pending_reboot = $1, health_at = NOW() WHERE id = $2', [pending_reboot ? 1 : 0, serverId]);
 
   // Certificate expiry alerts (within 7 days, once/day per cert).
@@ -94,7 +97,7 @@ router.post('/', async (req, res) => {
   }
 
   // --- Microsoft Defender posture + detections ---
-  try { await ingestDefender(server, req.body.defender, config, muted); }
+  try { await ingestDefender(server, req.body.defender, config, muted, req.body.tz_offset); }
   catch (e) { console.error('[Defender]', e.message); }
 
   // --- Hardening audit ---
@@ -126,7 +129,7 @@ function onceADay(key) {
   return true;
 }
 
-async function ingestDefender(server, d, config, muted) {
+async function ingestDefender(server, d, config, muted, tzOffset) {
   if (!d || typeof d !== 'object') return;
   const b = (v) => (v ? 1 : 0);
   const age = (v) => (v === null || v === undefined || v === '' ? null : parseInt(v));
@@ -141,7 +144,7 @@ async function ingestDefender(server, d, config, muted) {
        quick_scan_age_days=$9, full_scan_age_days=$10, engine_version=$11, product_version=$12,
        third_party=$13, updated_at=NOW()`,
     [server.id, b(d.available), b(d.av_enabled), b(d.realtime_enabled), b(d.behavior_monitor),
-     b(d.tamper_protected), age(d.signature_age_days), d.signature_updated || null,
+     b(d.tamper_protected), age(d.signature_age_days), toUtc(d.signature_updated, tzOffset),
      age(d.quick_scan_age_days), age(d.full_scan_age_days),
      String(d.engine_version || '').slice(0, 60), String(d.product_version || '').slice(0, 60),
      String(d.third_party || '').slice(0, 200)]
@@ -149,12 +152,16 @@ async function ingestDefender(server, d, config, muted) {
 
   // Malware detections: store new ones and alert on each.
   const threats = Array.isArray(d.threats) ? d.threats.slice(0, 25) : [];
+  // detected_at is also matched as agents before 2.60 had it stored, or their
+  // first corrected report would announce last week's malware again.
   for (const t of threats) {
     if (!t || !t.name || !t.detected_at) continue;
     const r = await db.query(
       `INSERT INTO threat_detections (server_id, name, resource, action_success, detected_at)
-       VALUES ($1,$2,$3,$4,$5) ON CONFLICT (server_id, name, detected_at) DO NOTHING`,
-      [server.id, String(t.name).slice(0, 200), String(t.resource || '').slice(0, 400), b(t.action_success), t.detected_at]
+       SELECT $1::int,$2::text,$3,$4::int,$5::timestamptz
+       WHERE NOT EXISTS (SELECT 1 FROM threat_detections WHERE server_id = $1::int AND name = $2::text AND detected_at = $6::timestamptz)
+       ON CONFLICT (server_id, name, detected_at) DO NOTHING`,
+      [server.id, String(t.name).slice(0, 200), String(t.resource || '').slice(0, 400), b(t.action_success), toUtc(t.detected_at, tzOffset), t.detected_at]
     );
     if (r.rowCount > 0 && config) {
       const cleaned = t.action_success ? ' (neutralised)' : ' — <b>NOT neutralised</b>';
@@ -323,7 +330,7 @@ async function ingestSmart(server, smart, config, muted) {
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NOW())
        ON CONFLICT (server_id, disk_key) DO UPDATE SET model=$3, serial=$4, media=$5, bus=$6, size_gb=$7, health=$8,
          op_status=$9, predict_failure=$10, temperature=$11, temperature_max=$12, wear=$13, power_on_hours=$14,
-         read_errors_unc=$15, write_errors_unc=$16, raid=$17, level=$18, reasons=$19, updated_at=NOW()`,
+         read_errors_unc=$15, write_errors_unc=$16, raid=$17, level=$18, reasons=$19, missing_since=NULL, updated_at=NOW()`,
       [server.id, d.key, d.model, d.serial, d.media, d.bus, d.size_gb, d.health, d.op_status, d.predict_failure ? 1 : 0,
        d.temp, d.temp_max, d.wear, d.power_on_hours, d.read_unc, d.write_unc, d.raid ? 1 : 0, a.level, a.reasons.join(',')]
     );
@@ -341,6 +348,11 @@ async function ingestSmart(server, smart, config, muted) {
   // removed or died outright - a dead drive often stops answering altogether.
   for (const r of prevRows) {
     if (seen.has(r.disk_key)) continue;
+    // One listing without it proves nothing: ESKFS01's second disk skipped a
+    // report now and then and raised a false alarm each time.
+    const verdict = missingVerdict(r.missing_since);
+    if (verdict === 'start') await db.query('UPDATE disk_smart SET missing_since = NOW() WHERE server_id = $1 AND disk_key = $2', [server.id, r.disk_key]);
+    if (verdict !== 'gone') continue;
     await db.query('DELETE FROM disk_smart WHERE server_id = $1 AND disk_key = $2', [server.id, r.disk_key]);
     alerts.push({ severity: 'warning', msg: `<b>Disk no longer detected</b> on ${label}: ${r.model || 'disk'}${r.serial ? ' (S/N ' + r.serial + ')' : ''} — removed, or stopped responding` });
   }

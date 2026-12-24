@@ -25,7 +25,18 @@
 // on its next report it matches itself exactly and updates, rather than being
 // seen as "a different serial" again and again.
 //
+// A third case: boards that ship with a filler serial ("Default string"). Two
+// clones then share uid AND serial, and one record flipped between their names
+// on every report. For those the hostname completes the key; a rename therefore
+// starts a new record, which is the lesser evil. The caller must look up
+// exactByUidSerial with the hostname as well when hasFillerSerial() is true.
+//
 // Pure and unit-tested.
+const FILLER = /^(to be filled by o\.?e\.?m\.?|default string|not applicable|not specified|not available|n\/a|none|unknown|o\.?e\.?m\.?|system serial number|chassis serial number|invalid|0+|1234567890?|123456789)$/i;
+function hasFillerSerial(serial) {
+  return FILLER.test(norm(serial));
+}
+
 function resolveWorkstation({ exactByUidSerial, anyByUid, existingByHost, hostname, uid, serial }) {
   const name = norm(hostname);
   const id = norm(uid);
@@ -41,7 +52,8 @@ function resolveWorkstation({ exactByUidSerial, anyByUid, existingByHost, hostna
   // so treat it as the same machine and update the row we have.
   if (id && anyByUid) {
     const existingSn = norm(anyByUid.serial);
-    if (sn && existingSn) {
+    const sameName = name && String(anyByUid.hostname || '').toLowerCase() === name.toLowerCase();
+    if (sn && existingSn && !(sameName && (hasFillerSerial(sn) || hasFillerSerial(existingSn)))) {
       return { workstationId: null, action: 'clone', cloneOf: anyByUid.clone_of || anyByUid.id, renamedFrom: null };
     }
     const renamed = name && anyByUid.hostname && anyByUid.hostname.toLowerCase() !== name.toLowerCase();
@@ -60,4 +72,4 @@ function norm(v) {
   return String(v === null || v === undefined ? '' : v).trim();
 }
 
-module.exports = { resolveWorkstation };
+module.exports = { resolveWorkstation, hasFillerSerial };

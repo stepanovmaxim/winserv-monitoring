@@ -38,7 +38,7 @@ router.post('/', requireAuth, requireAdmin, async (req, res) => {
   );
   logAction({
     action_id: r.rows[0].id, server_id, hostname: server.hostname,
-    label: ctype === 'reboot' ? 'reboot' : ctype === 'block_ip' ? `block IP ${param}` : ctype === 'uninstall_agent' ? 'uninstall agent' : ctype === 'force_update' ? 'force update' : `restart service ${param}`,
+    label: `${ctype.replace(/_/g, ' ')}${param ? ' ' + param : ''}`.slice(0, 200),
     new_state: 'QUEUED', source: 'web', actor: req.user.email,
   });
   res.json({ id: r.rows[0].id });
