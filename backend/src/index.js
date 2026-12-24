@@ -35,7 +35,7 @@ const streamRoutes = require('./routes/stream');
 const workstationRoutes = require('./routes/workstations');
 const updateRoutes = require('./routes/updates');
 const { runUpdateJobs } = require('./services/updateService');
-const { checkOfflineServers, loadAlertState } = require('./services/alertService');
+const { checkOfflineServers, checkSilentCollectors, loadAlertState } = require('./services/alertService');
 const { purgeOldData } = require('./services/retentionService');
 const { rollupMetrics } = require('./services/rollupService');
 const { runForecasts } = require('./services/diskForecastService');
@@ -173,6 +173,7 @@ async function start() {
   ensureWebhook();
 
   setInterval(checkOfflineServers, 30000);
+  setInterval(checkSilentCollectors, 30 * 60 * 1000);
 
   // Prune old metrics/events shortly after boot, then once a day.
   setTimeout(purgeOldData, 60000);

@@ -3,6 +3,7 @@ const { serverLabel } = require('../lib/serverLabel');
 const { sendTelegramMessage } = require('./telegram');
 const { broadcast } = require('./sseService');
 const { isMuted } = require('./maintenanceService');
+const { dispatchAlert } = require('./alertDispatch');
 const { sendWebhookAlert } = require('./webhookService');
 const { logAlert } = require('./alertLog');
 const { firstNum, thresholdTransition } = require('../lib/thresholds');
@@ -197,4 +198,27 @@ async function checkOfflineServers() {
   }
 }
 
-module.exports = { checkAlerts, checkOfflineServers, loadAlertState, handleBackOnline };
+// Online, yet nothing but metrics for hours. Three hosts sat like that for a
+// week: heartbeats were fine, so the panel looked healthy while services,
+// logons, Defender and disks were not being watched at all.
+async function checkSilentCollectors() {
+  try {
+    const rows = await db.queryAll(
+      `SELECT id, hostname, display_name, group_id, customer_id, ROUND(EXTRACT(EPOCH FROM NOW() - health_at) / 3600)::int AS hours
+       FROM servers s
+       WHERE status <> 'offline' AND last_seen > NOW() - INTERVAL '10 minutes' AND health_at < NOW() - INTERVAL '3 hours'
+         AND NOT EXISTS (SELECT 1 FROM alerts a WHERE a.group_key = 'collectors:' || s.id AND a.created_at > NOW() - INTERVAL '24 hours')`
+    );
+    for (const s of rows) {
+      if (await isMuted(s)) continue;
+      await dispatchAlert({
+        text: `<b>Checks not arriving</b> from ${serverLabel(s)}: online, but services, security and disks were last reported ${s.hours} h ago`,
+        severity: 'warning', kind: 'collectors', server_id: s.id, customer_id: s.customer_id, groupKey: 'collectors:' + s.id,
+      });
+    }
+  } catch (err) {
+    console.error('[Collectors check]', err.message);
+  }
+}
+
+module.exports = { checkSilentCollectors, checkAlerts, checkOfflineServers, loadAlertState, handleBackOnline };
