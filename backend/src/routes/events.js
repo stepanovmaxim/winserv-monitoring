@@ -10,6 +10,7 @@ const { sendWebhookAlert } = require('../services/webhookService');
 const { isMuted } = require('../services/maintenanceService');
 const { logAlert } = require('../services/alertLog');
 const { toUtc } = require('../lib/eventTime');
+const { isRoutineEvent } = require('../lib/routineEvents');
 
 const REGISTRATION_KEY = process.env.REGISTRATION_KEY || 'winserv-reg-key-change-me';
 const router = express.Router();
@@ -28,9 +29,7 @@ async function checkEventTriggers(serverId, newEvents) {
   if (!server || await isMuted(server)) return;
 
   for (const ev of newEvents) {
-    // Defender installs a throwaway MpKsl… driver with every signature update,
-    // which looks exactly like "new service installed" several times a day.
-    if (ev.event_id === 7045 && /\bMpKsl/i.test(ev.message || '')) continue;
+    if (isRoutineEvent(ev)) continue;
     const t = triggers.find(tr => tr.event_id === (ev.event_id || 0) &&
       (!tr.source_match || String(ev.source || '').toLowerCase().includes(tr.source_match.toLowerCase())));
     if (!t) continue;
