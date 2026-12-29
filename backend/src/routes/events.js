@@ -11,6 +11,8 @@ const { isMuted } = require('../services/maintenanceService');
 const { logAlert } = require('../services/alertLog');
 const { toUtc } = require('../lib/eventTime');
 const { isRoutineEvent } = require('../lib/routineEvents');
+const { serverLabel } = require('../lib/serverLabel');
+const { summarizeEvent } = require('../lib/eventSummary');
 
 const REGISTRATION_KEY = process.env.REGISTRATION_KEY || 'winserv-reg-key-change-me';
 const router = express.Router();
@@ -25,7 +27,7 @@ async function checkEventTriggers(serverId, newEvents) {
   if (!triggers.length) return;
   const cfg = await db.queryOne('SELECT id FROM telegram_config WHERE enabled = 1 LIMIT 1');
   if (!cfg) return;
-  const server = await db.queryOne('SELECT id, hostname, group_id, customer_id FROM servers WHERE id = $1', [serverId]);
+  const server = await db.queryOne('SELECT id, hostname, display_name, group_id, customer_id FROM servers WHERE id = $1', [serverId]);
   if (!server || await isMuted(server)) return;
 
   for (const ev of newEvents) {
@@ -36,8 +38,8 @@ async function checkEventTriggers(serverId, newEvents) {
     const key = serverId + ':' + t.event_id;
     if (Date.now() - (triggerAlerted.get(key) || 0) < 60 * 60 * 1000) continue;
     triggerAlerted.set(key, Date.now());
-    const short = String(ev.message || '').replace(/\s+/g, ' ').slice(0, 200);
-    const msg = `<b>Event ${t.event_id}</b> on ${server.hostname}${t.label ? ' — ' + t.label : ''}${short ? ': ' + short : ''}`;
+    const short = summarizeEvent(ev);
+    const msg = `<b>${t.label || 'Event ' + t.event_id}</b> on ${serverLabel(server)}${short ? ': ' + short : ''}`;
     sendTelegramMessage(msg).catch(() => {});
     sendWebhookAlert(msg);
     logAlert({ severity: t.severity, kind: 'event', message: msg, server_id: server.id, customer_id: server.customer_id });
